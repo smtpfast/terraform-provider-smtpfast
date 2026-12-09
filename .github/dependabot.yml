@@ -7,6 +7,10 @@ version: 2
 updates:
   - package-ecosystem: "gomod"
     directory: "/"
+    # HOLD (2026-12-09): no HashiCorp updates until we approve them by hand,
+    # after HashiCorp's Dec 2026 CI breach. Remove this block to lift the hold.
+    ignore:
+      - dependency-name: "github.com/hashicorp/*"
     schedule:
       interval: "weekly"
     cooldown:
@@ -26,6 +30,10 @@ updates:
   # Workflows run with repository secrets, so actions are kept current too.
   - package-ecosystem: "github-actions"
     directory: "/"
+    # HOLD (2026-12-09): no HashiCorp updates until we approve them by hand,
+    # after HashiCorp's Dec 2026 CI breach. Remove this block to lift the hold.
+    ignore:
+      - dependency-name: "hashicorp/*"
     schedule:
       interval: "weekly"
     cooldown:
