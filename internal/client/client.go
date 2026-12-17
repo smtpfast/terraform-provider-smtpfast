@@ -51,7 +51,8 @@ type APIError struct {
 	Message    string
 	// Code is the machine-readable error code when the API sends one, such as
 	// "revision_conflict" from the templates API or "domain_claimable".
-	Code string
+	Code           string
+	AllowedRegions []string
 }
 
 func (e *APIError) Error() string {
@@ -114,9 +115,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if res.StatusCode >= http.StatusBadRequest {
 		msg := strings.TrimSpace(string(data))
 		var body struct {
-			Error   string `json:"error"`
-			Message string `json:"message"`
-			Code    string `json:"code"`
+			Error          string   `json:"error"`
+			Message        string   `json:"message"`
+			Code           string   `json:"code"`
+			AllowedRegions []string `json:"allowed_regions"`
 			// Name carries the code on the Resend-compatible endpoints.
 			Name string `json:"name"`
 		}
@@ -128,6 +130,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 				apiErr.Message = body.Message
 			}
 			apiErr.Code = body.Code
+			apiErr.AllowedRegions = body.AllowedRegions
 			if apiErr.Code == "" {
 				apiErr.Code = body.Name
 			}

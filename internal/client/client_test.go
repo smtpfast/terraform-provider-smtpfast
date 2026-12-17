@@ -29,6 +29,9 @@ func TestCreateDomain(t *testing.T) {
 		if body["domain"] != "mail.example.com" {
 			t.Errorf("domain = %q", body["domain"])
 		}
+		if _, ok := body["region"]; ok {
+			t.Error("expected region to be omitted")
+		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(Domain{
 			ID:     "dom_1",
@@ -40,7 +43,7 @@ func TestCreateDomain(t *testing.T) {
 		})
 	})
 
-	got, err := c.CreateDomain(context.Background(), "mail.example.com")
+	got, err := c.CreateDomain(context.Background(), "mail.example.com", "")
 	if err != nil {
 		t.Fatalf("CreateDomain: %v", err)
 	}
@@ -95,7 +98,7 @@ func TestAPIErrorMessage(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":"domain is required"}`))
 	})
 
-	_, err := c.CreateDomain(context.Background(), "")
+	_, err := c.CreateDomain(context.Background(), "", "")
 	apiErr, ok := err.(*APIError)
 	if !ok {
 		t.Fatalf("expected *APIError, got %T", err)

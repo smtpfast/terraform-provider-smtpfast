@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -49,6 +50,7 @@ type fakeAPI struct {
 	// domainVerifyAfter and domainVerifyFailures are the VerifyAfter and
 	// VerifyFailures of every new domain.
 	domainVerifyAfter, domainVerifyFailures int
+	allowedRegions                          []string
 
 	// conflictNextTemplateWrite simulates an edit made in the dashboard right
 	// before the next template update or publish arrives.
@@ -85,11 +87,16 @@ type fakeProperty struct {
 
 type fakeDomain struct {
 	ID, Domain, Status string
+	RequestedRegion    string
 	Receiving          bool
 	// VerifyAfter is how many verify calls answer pending before one answers
 	// verified (-1: never). VerifyFailures is how many answer 503 first.
 	// VerifyCalls counts them all.
 	VerifyAfter, VerifyFailures, VerifyCalls int
+}
+
+func (d *fakeDomain) region() string {
+	return cmp.Or(d.RequestedRegion, "eu-west-2")
 }
 
 type fakeForm struct {
@@ -142,6 +149,8 @@ func newFakeAPI(t *testing.T) (*fakeAPI, string) {
 		invites:    map[string]*fakeInvite{},
 		links:      map[string]*fakeLinkDomain{},
 		callerRole: "owner",
+
+		allowedRegions: []string{"eu-west-2", "eu-central-1"},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
@@ -589,7 +598,7 @@ func fakeDomainRecords(d *fakeDomain, live bool) []map[string]any {
 	out = append(out,
 		map[string]any{"type": "TXT", "name": d.Domain, "value": spf, "priority": nil, "ttl": "Auto", "purpose": "SPF authorization", "category": "sending"},
 		map[string]any{"type": "TXT", "name": "_dmarc." + d.Domain, "value": "v=DMARC1; p=none;", "priority": nil, "ttl": "Auto", "purpose": "DMARC policy", "category": "verification"},
-		map[string]any{"type": "MX", "name": "bounce." + d.Domain, "value": "feedback-smtp.eu-west-2.amazonses.com", "priority": 10, "ttl": "Auto", "purpose": "MAIL FROM bounce delivery", "category": "sending"},
+		map[string]any{"type": "MX", "name": "bounce." + d.Domain, "value": "feedback-smtp." + d.region() + ".amazonses.com", "priority": 10, "ttl": "Auto", "purpose": "MAIL FROM bounce delivery", "category": "sending"},
 		map[string]any{"type": "TXT", "name": "bounce." + d.Domain, "value": spf, "priority": nil, "ttl": "Auto", "purpose": "MAIL FROM SPF", "category": "sending"},
 	)
 	if live {
@@ -601,7 +610,7 @@ func fakeDomainRecords(d *fakeDomain, live bool) []map[string]any {
 		}
 	}
 	if d.Receiving {
-		out = append(out, map[string]any{"type": "MX", "name": d.Domain, "value": "inbound-smtp.eu-west-2.amazonaws.com", "priority": 10, "purpose": "Inbound mail", "category": "receiving", "ttl": "Auto", "actual_value": nil, "live_check": nil})
+		out = append(out, map[string]any{"type": "MX", "name": d.Domain, "value": "inbound-smtp." + d.region() + ".amazonaws.com", "priority": 10, "purpose": "Inbound mail", "category": "receiving", "ttl": "Auto", "actual_value": nil, "live_check": nil})
 	}
 	return out
 }
@@ -651,7 +660,14 @@ func (f *fakeAPI) serveDomains(w http.ResponseWriter, method, id string, body ma
 		writeJSON(w, http.StatusOK, listBody(rows))
 		return
 	case method == http.MethodPost && id == "":
-		d := &fakeDomain{ID: f.nextID("dom"), Domain: body["domain"].(string), Status: "pending", VerifyAfter: f.domainVerifyAfter, VerifyFailures: f.domainVerifyFailures}
+		region, _ := body["region"].(string)
+		if _, set := body["region"]; set && !slices.Contains(f.allowedRegions, region) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error": "Region unavailable", "code": "region_not_available", "allowed_regions": f.allowedRegions,
+			})
+			return
+		}
+		d := &fakeDomain{ID: f.nextID("dom"), Domain: body["domain"].(string), RequestedRegion: region, Status: "pending", VerifyAfter: f.domainVerifyAfter, VerifyFailures: f.domainVerifyFailures}
 		f.domains[d.ID] = d
 		// Create answers without a receiving block, region or statuses.
 		writeJSON(w, http.StatusCreated, map[string]any{"id": d.ID, "domain": d.Domain, "name": d.Domain, "status": d.Status, "dns_records": fakeDomainRecords(d, false), "created_at": f.now()})
@@ -669,7 +685,7 @@ func (f *fakeAPI) serveDomains(w http.ResponseWriter, method, id string, body ma
 		}
 		return map[string]any{
 			"enabled": d.Receiving, "status": status,
-			"mx_record": map[string]any{"name": d.Domain, "type": "MX", "priority": 10, "value": "inbound-smtp.eu-west-2.amazonaws.com"},
+			"mx_record": map[string]any{"name": d.Domain, "type": "MX", "priority": 10, "value": "inbound-smtp." + d.region() + ".amazonaws.com"},
 		}
 	}
 	switch method {
@@ -681,7 +697,7 @@ func (f *fakeAPI) serveDomains(w http.ResponseWriter, method, id string, body ma
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id": d.ID, "domain": d.Domain, "name": d.Domain, "status": d.Status, "receiving": receiving(), "dns_records": fakeDomainRecords(d, true),
 			"dkim_status": checks, "spf_status": checks, "dmarc_status": "verified", "mail_from_status": checks,
-			"mail_from_domain": "bounce." + d.Domain, "region": "eu-west-2",
+			"mail_from_domain": "bounce." + d.Domain, "region": d.region(),
 		})
 	case http.MethodPatch:
 		enabled, _ := body["receiving_enabled"].(bool)
