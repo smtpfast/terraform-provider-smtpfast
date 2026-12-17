@@ -106,7 +106,7 @@ func TestPlanApplyDomainRegionErrors(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config:      fmt.Sprintf(config, "us-east-1"),
-				ExpectError: regexp.MustCompile("value must be one of"),
+				ExpectError: regexp.MustCompile("Domain region unavailable"),
 			},
 			{
 				Config:      fmt.Sprintf(config, "eu-central-1"),
