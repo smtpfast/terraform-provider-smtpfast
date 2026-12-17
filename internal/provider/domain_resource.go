@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -106,7 +105,6 @@ func (r *domainResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				MarkdownDescription: "The Amazon SES region that sends and receives email for this domain. Defaults to `eu-west-2` (London). Set `eu-central-1` for Frankfurt. Changing the region forces a new resource. Removing the setting keeps the current region.",
 				Optional:            true,
 				Computed:            true,
-				Validators:          []validator.String{stringvalidator.OneOf("eu-west-2", "eu-central-1")},
 				PlanModifiers: []planmodifier.String{
 					useKnownStateForUnknown{},
 					stringplanmodifier.RequiresReplaceIfConfigured(),
