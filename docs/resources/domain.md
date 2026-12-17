@@ -33,6 +33,7 @@ Needs a provider API key with the `domain:read` and `domain:write` scopes, creat
 
 resource "smtpfast_domain" "example" {
   domain = "mail.example.com"
+  region = "eu-central-1"
 
   # Deleting the domain stops all sending from it, and adding it again gives
   # new DKIM records.
@@ -74,6 +75,7 @@ output "ses_region" {
 ### Optional
 
 - `receiving_enabled` (Boolean) Turn inbound email on for this domain (paid plans). The domain must be verified for sending, or be a subdomain of a domain that is already verified on the team. For a brand-new domain that is not such a subdomain, set this in a later apply once `status` is `verified`. When enabled, `records` gains `receiving_mx`, the MX record (with `priority`) to publish. Leaving it unset keeps whatever the domain currently has; a new domain starts with receiving off.
+- `region` (String) The Amazon SES region that sends and receives email for this domain. Defaults to `eu-west-2` (London). Set `eu-central-1` for Frankfurt. Changing the region forces a new resource. Removing the setting keeps the current region.
 
 ### Read-Only
 
@@ -85,7 +87,6 @@ output "ses_region" {
 - `mail_from_status` (String) Custom MAIL FROM status from the last check: `pending`, `verified`, or `failed`.
 - `receiving_status` (String) Inbound status: `disabled`, `pending` (MX record not seen yet), `active`, or `failed` (another MX record ties or outranks ours).
 - `records` (Attributes Map) DNS records to publish, keyed by role: `dkim_1`, `dkim_2`, `dkim_3`, `spf`, `dmarc`, `mail_from_mx`, `mail_from_spf`, and `receiving_mx` while receiving is on. The keys are known when the domain is planned, before it exists, so `for_each = smtpfast_domain.example.records` works on the first apply. (see [below for nested schema](#nestedatt--records))
-- `region` (String) The Amazon SES region that sends for this domain, such as `eu-west-2`. SMTPfast picks it; there is no input for it.
 - `spf_include` (String) The domain SMTPfast needs in the apex SPF record, such as `amazonses.com`. Use it to merge SMTPfast into an SPF record that already lists other senders: `include:${smtpfast_domain.example.spf_include}`. A domain must have only one SPF record.
 - `spf_status` (String) SPF status from the last check: `pending` or `verified`. SPF does not gate sending.
 - `status` (String) Verification status: `pending`, `verified`, or `failed`. `verified` means the domain can send. To wait for it in the same apply, add a `smtpfast_domain_verification`.

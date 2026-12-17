@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -101,9 +102,13 @@ func (r *domainResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed:            true,
 			},
 			"region": schema.StringAttribute{
-				MarkdownDescription: "The Amazon SES region that sends for this domain, such as `eu-west-2`. SMTPfast picks it; there is no input for it.",
+				MarkdownDescription: "The Amazon SES region that sends and receives email for this domain. Defaults to `eu-west-2` (London). Set `eu-central-1` for Frankfurt. Changing the region forces a new resource. Removing the setting keeps the current region.",
+				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{useKnownStateForUnknown{}},
+				PlanModifiers: []planmodifier.String{
+					useKnownStateForUnknown{},
+					stringplanmodifier.RequiresReplaceIfConfigured(),
+				},
 			},
 			"mail_from_domain": schema.StringAttribute{
 				MarkdownDescription: "The custom MAIL FROM (bounce) domain, always `bounce.<domain>`. Its MX and SPF records are `records.mail_from_mx` and `records.mail_from_spf`.",
@@ -186,8 +191,18 @@ func (r *domainResource) Create(ctx context.Context, req resource.CreateRequest,
 	// Read before mapToState overwrites the plan with the create response,
 	// which has receiving off.
 	receiving := plan.ReceivingEnabled.ValueBool()
-	domain, err := r.client.CreateDomain(ctx, plan.Domain.ValueString())
+	region := plan.Region.ValueString()
+	domain, err := r.client.CreateDomain(ctx, plan.Domain.ValueString(), region)
 	if err != nil {
+		var apiErr *client.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == 422 && apiErr.Code == "region_not_available" {
+			detail := fmt.Sprintf("Region %q is unavailable for this team.", region)
+			if len(apiErr.AllowedRegions) > 0 {
+				detail += "\n\nChoose one of the team's allowed_regions: " + strings.Join(apiErr.AllowedRegions, ", ") + "."
+			}
+			resp.Diagnostics.AddAttributeError(path.Root("region"), "Domain region unavailable", detail)
+			return
+		}
 		resp.Diagnostics.AddError("Error creating domain", err.Error())
 		return
 	}
@@ -244,7 +259,7 @@ func (r *domainResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(saveReceivingMX(ctx, domain, resp.Private)...)
 }
 
-// Update handles the receiving toggle; the domain name itself forces replacement.
+// Update handles the receiving toggle.
 func (r *domainResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state domainResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -308,7 +323,10 @@ func (r *domainResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !plan.Domain.Equal(state.Domain) || plan.ReceivingEnabled.IsUnknown() || plan.ReceivingEnabled.Equal(state.ReceivingEnabled) {
+	if !plan.Domain.Equal(state.Domain) || !plan.Region.Equal(state.Region) {
+		return
+	}
+	if plan.ReceivingEnabled.IsUnknown() || plan.ReceivingEnabled.Equal(state.ReceivingEnabled) {
 		return
 	}
 

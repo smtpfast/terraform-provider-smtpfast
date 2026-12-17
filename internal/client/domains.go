@@ -84,9 +84,13 @@ func (c *Client) SetDomainReceiving(ctx context.Context, id string, enabled bool
 }
 
 // CreateDomain registers a new sending domain.
-func (c *Client) CreateDomain(ctx context.Context, domain string) (*Domain, error) {
+func (c *Client) CreateDomain(ctx context.Context, domain, region string) (*Domain, error) {
+	body := map[string]string{"domain": domain}
+	if region != "" {
+		body["region"] = region
+	}
 	var out Domain
-	err := c.do(ctx, http.MethodPost, "/v1/domains", map[string]string{"domain": domain}, &out)
+	err := c.do(ctx, http.MethodPost, "/v1/domains", body, &out)
 	if err != nil {
 		return nil, err
 	}

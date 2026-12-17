@@ -6,6 +6,7 @@
 
 resource "smtpfast_domain" "example" {
   domain = "mail.example.com"
+  region = "eu-central-1"
 
   # Deleting the domain stops all sending from it, and adding it again gives
   # new DKIM records.
