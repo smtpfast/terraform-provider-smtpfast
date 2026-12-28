@@ -1,7 +1,8 @@
 // Package client is a small HTTP client for the SMTPfast (smtpfa.st) API.
 // It wraps the v1 endpoints the Terraform provider needs: sending domains,
 // link domains, API keys, webhooks, templates, inboxes and their labels, contact
-// properties, segments, signup forms, and team members and invitations.
+// properties, segments, topics, signup forms, automations, and team members and
+// invitations.
 package client
 
 import (
@@ -53,6 +54,16 @@ type APIError struct {
 	// "revision_conflict" from the templates API or "domain_claimable".
 	Code           string
 	AllowedRegions []string
+	// Issues lists every problem the API found in a refused definition, such
+	// as an automation's steps.
+	Issues []APIIssue
+}
+
+// APIIssue is one problem in a refused request body.
+type APIIssue struct {
+	Path    string `json:"path"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 func (e *APIError) Error() string {
@@ -115,10 +126,11 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if res.StatusCode >= http.StatusBadRequest {
 		msg := strings.TrimSpace(string(data))
 		var body struct {
-			Error          string   `json:"error"`
-			Message        string   `json:"message"`
-			Code           string   `json:"code"`
-			AllowedRegions []string `json:"allowed_regions"`
+			Error          string     `json:"error"`
+			Message        string     `json:"message"`
+			Code           string     `json:"code"`
+			AllowedRegions []string   `json:"allowed_regions"`
+			Issues         []APIIssue `json:"issues"`
 			// Name carries the code on the Resend-compatible endpoints.
 			Name string `json:"name"`
 		}
@@ -131,6 +143,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 			}
 			apiErr.Code = body.Code
 			apiErr.AllowedRegions = body.AllowedRegions
+			apiErr.Issues = body.Issues
 			if apiErr.Code == "" {
 				apiErr.Code = body.Name
 			}

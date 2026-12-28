@@ -7,6 +7,16 @@
       "PATCH /v1/api-keys/{id}",
       "DELETE /v1/api-keys/{id}"
     ],
+    "smtpfast_automation": [
+      "POST /v1/automations",
+      "GET /v1/automations/{id}",
+      "PATCH /v1/automations/{id}",
+      "DELETE /v1/automations/{id}",
+      "POST /v1/automations/{id}/publish",
+      "POST /v1/automations/{id}/activate",
+      "POST /v1/automations/{id}/pause",
+      "POST /v1/automations/{id}/archive"
+    ],
     "smtpfast_contact_property": [
       "POST /v1/contact-properties",
       "GET /v1/contact-properties/{id}",
@@ -74,6 +84,13 @@
       "DELETE /v1/templates/{id}",
       "POST /v1/templates/{id}/publish"
     ],
+    "smtpfast_topic": [
+      "POST /v1/topics",
+      "GET /v1/topics",
+      "GET /v1/topics/{id}",
+      "PATCH /v1/topics/{id}",
+      "DELETE /v1/topics/{id}"
+    ],
     "smtpfast_webhook": [
       "POST /v1/webhooks",
       "GET /v1/webhooks/{id}",
@@ -109,6 +126,12 @@
       ]
     },
     {
+      "reason": "Automation runs are contacts moving through an automation, started and ended at runtime.",
+      "rules": [
+        "/v1/automations/{id}/runs/**"
+      ]
+    },
+    {
       "reason": "Suppressions are list data that grows with bounces, complaints and unsubscribes.",
       "rules": [
         "/v1/suppressions/**"
@@ -125,7 +148,8 @@
       "rules": [
         "/v1/logs/**",
         "/v1/analytics/**",
-        "/v1/usage/**"
+        "/v1/usage/**",
+        "GET /v1/automations/{id}/metrics"
       ]
     },
     {
@@ -142,7 +166,9 @@
         "POST /v1/webhooks/{id}/test",
         "POST /v1/webhooks/{id}/signing-secret/rotate",
         "POST /v1/forms/{id}/welcome-preview",
-        "POST /v1/link-domains/{id}/refresh"
+        "POST /v1/link-domains/{id}/refresh",
+        "POST /v1/automations/{id}/duplicate",
+        "POST /v1/automations/{id}/steps/{id}/test"
       ]
     },
     {
@@ -166,13 +192,20 @@
         "GET /v1/inboxes",
         "GET /v1/link-domains",
         "GET /v1/templates",
-        "GET /v1/webhooks"
+        "GET /v1/webhooks",
+        "GET /v1/automations"
       ]
     },
     {
       "reason": "Same update as PATCH /v1/webhooks/{id}, which smtpfast_webhook uses.",
       "rules": [
         "PUT /v1/webhooks/{id}"
+      ]
+    },
+    {
+      "reason": "Same as POST /v1/automations/{id}/activate, which smtpfast_automation uses to resume a paused automation.",
+      "rules": [
+        "POST /v1/automations/{id}/resume"
       ]
     },
     {

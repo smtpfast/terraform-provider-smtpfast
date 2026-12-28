@@ -1,6 +1,6 @@
 # Terraform Provider for SMTPfast
 
-Manage your [SMTPfast](https://smtpfa.st) transactional email setup as code: sending domains, API keys, webhooks, templates, inboxes and their labels, contact properties, segments, signup forms, and your team's members and invitations.
+Manage your [SMTPfast](https://smtpfa.st) transactional email setup as code: sending domains, API keys, webhooks, templates, inboxes and their labels, contact properties, segments, topics, signup forms, automations, and your team's members and invitations.
 
 Built with the [Terraform Plugin Framework](https://developer.hashicorp.com/terraform/plugin/framework).
 
@@ -100,6 +100,38 @@ resource "smtpfast_template" "order_confirmation" {
 
 If someone edits the template in the dashboard after your plan, the apply stops with a conflict instead of overwriting their change, and the next plan shows the difference.
 
+### Automations
+
+An automation is a trigger and the steps after it, in the API's steps-and-connections shape, with each step's `config` written with `jsonencode()`. Every apply writes the draft and publishes it, and a new automation is activated, so the version in your repo is the one that runs:
+
+```hcl
+resource "smtpfast_topic" "product_updates" {
+  name                 = "Product updates"
+  default_subscription = "opt_in"
+}
+
+resource "smtpfast_automation" "welcome" {
+  name = "Welcome series"
+
+  steps = [
+    { key = "trigger", type = "trigger", config = jsonencode({ type = "form_confirmed", form_id = smtpfast_signup_form.newsletter.id }) },
+    { key = "welcome", type = "send_email", config = jsonencode({ subject = "Welcome to Acme", markdown = file("${path.module}/welcome.md") }) },
+    { key = "wait", type = "delay", config = jsonencode({ duration = "2 days" }) },
+    { key = "tips", type = "send_email", config = jsonencode({ subject = "Three tips", markdown = file("${path.module}/tips.md") }) },
+  ]
+
+  connections = [
+    { from = "trigger", to = "welcome" },
+    { from = "welcome", to = "wait" },
+    { from = "wait", to = "tips" },
+  ]
+
+  settings = jsonencode({ from = "Acme <hello@mail.example.com>", topic_id = smtpfast_topic.product_updates.id })
+}
+```
+
+A change made in the dashboard shows up in the next plan. A pause made there is kept unless the configuration sets `active = true`. Destroying an automation that has run pauses and archives it instead of deleting it, so its runs and numbers stay.
+
 ### Team
 
 People join a team by accepting an invitation, so the two team resources split the work. `smtpfast_team_invite` sends the invitation (a real email, and it needs a paid plan and a free seat). Once the person has accepted, `smtpfast_team_member` adopts them and manages their role:
@@ -147,7 +179,7 @@ Use two keys. Terraform's key manages the setup; for a sending domain and the ap
 
 The provider checks the key only when a resource or data source calls the API. A configuration where nothing uses SMTPfast in one environment (`count = 0` in staging, say) plans and applies there without a key.
 
-Give the key the scopes for what you manage. The default set covers domains, webhooks, templates, contact properties, segments and signup forms. Add `apikey:manage` to manage `smtpfast_api_key`, `inbound:read` for `smtpfast_inbox` and `smtpfast_inbox_label`, and `team:read` and `team:manage` for `smtpfast_team_invite` and `smtpfast_team_member`. Each resource page lists its scopes.
+Give the key the scopes for what you manage. The default set covers domains, webhooks, templates, contact properties, segments, topics, signup forms and automations. Add `apikey:manage` to manage `smtpfast_api_key`, `inbound:read` for `smtpfast_inbox` and `smtpfast_inbox_label`, and `team:read` and `team:manage` for `smtpfast_team_invite` and `smtpfast_team_member`. Each resource page lists its scopes.
 
 ### Resources and data sources
 
@@ -163,11 +195,14 @@ Give the key the scopes for what you manage. The default set covers domains, web
 | Resource | `smtpfast_contact_property` | A declared custom contact field with its default value. |
 | Resource | `smtpfast_inbox_label` | A named, colored label in an inbox. |
 | Resource | `smtpfast_segment` | A contact segment for targeting broadcasts (the segment, not who is in it). |
+| Resource | `smtpfast_topic` | A subscription topic contacts opt in to or out of (the topic, not who is subscribed). |
 | Resource | `smtpfast_signup_form` | A hosted signup form, with double opt-in, Turnstile and a welcome email. |
 | Resource | `smtpfast_team_invite` | An invitation to the team. Creating it emails the person. |
 | Resource | `smtpfast_team_member` | An existing member's role and billing access. Destroying it removes them from the team. |
+| Resource | `smtpfast_automation` | An automation's steps, connections and settings, published and activated on apply. |
 | Data source | `smtpfast_domain` | Look up an existing domain by ID or name. |
 | Data source | `smtpfast_segment` | Look up an existing segment by ID or name. |
+| Data source | `smtpfast_topic` | Look up an existing topic by ID or name. |
 
 Full reference docs live in [`docs/`](docs/) and, once published, on the Terraform Registry. Runnable examples are in [`examples/`](examples/).
 
@@ -184,7 +219,7 @@ make docs      # regenerate docs/ from schema + examples
 make spec-coverage  # list API operations not classified in spec-coverage.json
 ```
 
-When the Terraform CLI is on your `PATH`, `make test` also runs real plan, apply and import cycles against an in-memory fake of the API (`internal/provider/fake_api_test.go`). They catch perpetual diffs and inconsistent results without credentials; without Terraform they are skipped.
+When the Terraform CLI is on your `PATH`, `make test` also runs real plan, apply and import cycles against an in-memory fake of the API (`internal/provider/fake_api_test.go`). They catch perpetual diffs and inconsistent results without credentials; without Terraform they are skipped. The topic and automation tests also drive the provider over the plugin protocol against the same fake (`internal/provider/protocol_test.go`), with Terraform's own checks after each apply, so they run without the CLI.
 
 ### Try it locally
 
