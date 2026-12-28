@@ -109,12 +109,12 @@ func TestTopicDataSource(t *testing.T) {
 	r.mustApply(map[string]any{"name": "News", "description": "Monthly", "default_subscription": "opt_in", "visibility": "public"})
 	id := r.str("id")
 
-	byName, diags := h.readDataSource("smtpfast_topic", map[string]any{"name": "News"})
+	byName, diags := h.readTopicDataSource(map[string]any{"name": "News"})
 	requireNoDiags(t, "read by name", diags)
 	if got := getPath(t, byName, "id"); !got.Equal(r.get("id")) {
 		t.Fatalf("id by name = %s, want %s", got, id)
 	}
-	byID, diags := h.readDataSource("smtpfast_topic", map[string]any{"id": id})
+	byID, diags := h.readTopicDataSource(map[string]any{"id": id})
 	requireNoDiags(t, "read by id", diags)
 	for _, attr := range []string{"name", "description", "default_subscription", "visibility", "created_at"} {
 		if !getPath(t, byID, attr).Equal(r.get(attr)) {
@@ -122,8 +122,8 @@ func TestTopicDataSource(t *testing.T) {
 		}
 	}
 
-	_, diags = h.readDataSource("smtpfast_topic", map[string]any{"name": "Nobody"})
+	_, diags = h.readTopicDataSource(map[string]any{"name": "Nobody"})
 	requireErrorContaining(t, diags, `No topic named "Nobody"`)
-	_, diags = h.readDataSource("smtpfast_topic", map[string]any{"name": "News", "id": id})
+	_, diags = h.readTopicDataSource(map[string]any{"name": "News", "id": id})
 	requireErrorContaining(t, diags, "Invalid Attribute Combination")
 }

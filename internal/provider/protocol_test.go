@@ -230,6 +230,9 @@ type protoResource struct {
 	schema   *tfprotov6.Schema
 	state    tftypes.Value
 	private  []byte
+	// tainted is set, as Terraform does, when a create failed after the
+	// provider returned state: the next apply replaces the resource.
+	tainted bool
 }
 
 func (h *protoHarness) resource(typeName string) *protoResource {
@@ -283,12 +286,14 @@ type protoPlan struct {
 	planned         tftypes.Value
 	private         []byte
 	requiresReplace []*tftypes.AttributePath
-	diags           []*tfprotov6.Diagnostic
+	// replace is set for a tainted resource.
+	replace bool
+	diags   []*tfprotov6.Diagnostic
 }
 
 // noop reports whether the plan changes nothing.
 func (p protoPlan) noop(prior tftypes.Value) bool {
-	return p.planned.Equal(prior)
+	return !p.replace && p.planned.Equal(prior)
 }
 
 func (r *protoResource) plan(attrs map[string]any) protoPlan {
@@ -308,7 +313,7 @@ func (r *protoResource) plan(attrs map[string]any) protoPlan {
 	if err != nil {
 		r.h.t.Fatal(err)
 	}
-	p := protoPlan{private: resp.PlannedPrivate, requiresReplace: resp.RequiresReplace, diags: resp.Diagnostics}
+	p := protoPlan{private: resp.PlannedPrivate, requiresReplace: resp.RequiresReplace, replace: r.tainted, diags: resp.Diagnostics}
 	if !hasErrorDiag(resp.Diagnostics) {
 		p.planned = r.h.decode(r.schema, resp.PlannedState)
 	}
@@ -329,7 +334,7 @@ func (r *protoResource) apply(attrs map[string]any) []*tfprotov6.Diagnostic {
 	if p.noop(r.state) {
 		return p.diags
 	}
-	if len(p.requiresReplace) > 0 && !r.state.IsNull() {
+	if (p.replace || len(p.requiresReplace) > 0) && !r.state.IsNull() {
 		if d := r.destroy(); hasErrorDiag(d) {
 			return d
 		}
@@ -338,6 +343,13 @@ func (r *protoResource) apply(attrs map[string]any) []*tfprotov6.Diagnostic {
 			return p.diags
 		}
 	}
+	return r.applyPlan(attrs, p)
+}
+
+// applyPlan applies a plan made earlier, like terraform apply with a saved
+// plan: nothing is refreshed first.
+func (r *protoResource) applyPlan(attrs map[string]any, p protoPlan) []*tfprotov6.Diagnostic {
+	r.h.t.Helper()
 	resp, err := r.h.srv.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
 		TypeName:       r.typeName,
 		PriorState:     r.h.dynamic(r.schema, r.state),
@@ -348,9 +360,12 @@ func (r *protoResource) apply(attrs map[string]any) []*tfprotov6.Diagnostic {
 	if err != nil {
 		r.h.t.Fatal(err)
 	}
-	// Terraform keeps what the provider returns, errors or not.
+	// Terraform keeps what the provider returns, errors or not, and taints
+	// what a failed create returns.
+	creating := r.state.IsNull()
 	r.state = r.h.decode(r.schema, resp.NewState)
 	r.private = resp.Private
+	r.tainted = creating && hasErrorDiag(resp.Diagnostics) && !r.state.IsNull()
 	if !hasErrorDiag(resp.Diagnostics) {
 		assertConsistent(r.h.t, p.planned, r.state)
 	}
@@ -403,6 +418,7 @@ func (r *protoResource) destroy() []*tfprotov6.Diagnostic {
 	if !hasErrorDiag(resp.Diagnostics) {
 		r.state = tftypes.NewValue(r.schema.ValueType(), nil)
 		r.private = nil
+		r.tainted = false
 	}
 	return resp.Diagnostics
 }
@@ -469,9 +485,10 @@ func (r *protoResource) boolean(attrPath string) bool {
 	return b
 }
 
-// readDataSource reads a data source with attrs as its configuration.
-func (h *protoHarness) readDataSource(typeName string, attrs map[string]any) (tftypes.Value, []*tfprotov6.Diagnostic) {
+// readTopicDataSource reads smtpfast_topic with attrs as its configuration.
+func (h *protoHarness) readTopicDataSource(attrs map[string]any) (tftypes.Value, []*tfprotov6.Diagnostic) {
 	h.t.Helper()
+	const typeName = "smtpfast_topic"
 	s := h.dataSources[typeName]
 	cfg := h.value(s, attrs)
 	vresp, err := h.srv.ValidateDataResourceConfig(context.Background(), &tfprotov6.ValidateDataResourceConfigRequest{TypeName: typeName, Config: h.dynamic(s, cfg)})

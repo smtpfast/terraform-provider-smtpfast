@@ -1582,6 +1582,14 @@ func (f *fakeAPI) serveAutomations(w http.ResponseWriter, method, id, action str
 		writeJSON(w, status, out)
 	}
 
+	if method == http.MethodGet && id == "" {
+		rows := []map[string]any{}
+		for _, a := range f.automation {
+			rows = append(rows, format(a))
+		}
+		writeJSON(w, http.StatusOK, listBody(rows))
+		return
+	}
 	if method == http.MethodPost && id == "" {
 		name, _ := body["name"].(string)
 		if strings.TrimSpace(name) == "" {

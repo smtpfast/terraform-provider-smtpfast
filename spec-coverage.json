@@ -9,6 +9,7 @@
     ],
     "smtpfast_automation": [
       "POST /v1/automations",
+      "GET /v1/automations",
       "GET /v1/automations/{id}",
       "PATCH /v1/automations/{id}",
       "DELETE /v1/automations/{id}",
@@ -192,8 +193,7 @@
         "GET /v1/inboxes",
         "GET /v1/link-domains",
         "GET /v1/templates",
-        "GET /v1/webhooks",
-        "GET /v1/automations"
+        "GET /v1/webhooks"
       ]
     },
     {

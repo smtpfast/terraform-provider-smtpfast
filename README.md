@@ -102,9 +102,13 @@ If someone edits the template in the dashboard after your plan, the apply stops 
 
 ### Automations
 
-An automation is a trigger and the steps after it, in the API's steps-and-connections shape, with each step's `config` written with `jsonencode()`. Every apply writes the draft and publishes it, and a new automation is activated, so the version in your repo is the one that runs:
+An automation is a trigger and the steps after it, in the API's steps-and-connections shape, with each step's `config` written with `jsonencode()`. An apply that changes it writes the draft and publishes it, and a new automation is activated, so the version in your repo is the one that runs:
 
 ```hcl
+resource "smtpfast_signup_form" "newsletter" {
+  name = "Newsletter"
+}
+
 resource "smtpfast_topic" "product_updates" {
   name                 = "Product updates"
   default_subscription = "opt_in"
@@ -115,9 +119,9 @@ resource "smtpfast_automation" "welcome" {
 
   steps = [
     { key = "trigger", type = "trigger", config = jsonencode({ type = "form_confirmed", form_id = smtpfast_signup_form.newsletter.id }) },
-    { key = "welcome", type = "send_email", config = jsonencode({ subject = "Welcome to Acme", markdown = file("${path.module}/welcome.md") }) },
+    { key = "welcome", type = "send_email", config = jsonencode({ subject = "Welcome to Acme", markdown = "Thanks for joining.\n\n[Unsubscribe]({{unsubscribe_url}})" }) },
     { key = "wait", type = "delay", config = jsonencode({ duration = "2 days" }) },
-    { key = "tips", type = "send_email", config = jsonencode({ subject = "Three tips", markdown = file("${path.module}/tips.md") }) },
+    { key = "tips", type = "send_email", config = jsonencode({ subject = "Three tips", markdown = "Here is how to get started.\n\n[Unsubscribe]({{unsubscribe_url}})" }) },
   ]
 
   connections = [
@@ -130,7 +134,7 @@ resource "smtpfast_automation" "welcome" {
 }
 ```
 
-A change made in the dashboard shows up in the next plan. A pause made there is kept unless the configuration sets `active = true`. Destroying an automation that has run pauses and archives it instead of deleting it, so its runs and numbers stay.
+A change made in the dashboard shows up in the next plan. A pause made there is kept unless the configuration sets `active = true`. Destroying an automation that was activated pauses and archives it instead of deleting it, so its runs and numbers stay.
 
 ### Team
 

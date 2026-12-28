@@ -248,9 +248,10 @@ func TestAutomationInactive(t *testing.T) {
 	}
 }
 
-// A publish the API refuses leaves the automation in state as an unpublished
-// draft, so fixing the configuration and applying again finishes the job.
-func TestAutomationPublishRefused(t *testing.T) {
+// A create whose publish the API refuses keeps the draft in state, tainted
+// as Terraform does, so the next apply replaces it: the draft never ran, so
+// it is deleted outright.
+func TestAutomationCreatePublishRefused(t *testing.T) {
 	api, url := newFakeAPI(t)
 	h := newProtoHarness(t, url)
 	r := h.resource("smtpfast_automation")
@@ -261,18 +262,48 @@ func TestAutomationPublishRefused(t *testing.T) {
 	requireErrorContaining(t, diags, "Error publishing automation")
 	requireErrorContaining(t, diags, "steps[3].config: Add {{unsubscribe_url}} to the email body")
 	requireCalls(t, api, "POST", "POST publish")
-	if r.state.IsNull() || r.boolean("active") || !r.boolean("has_unpublished_changes") {
+	if r.state.IsNull() || !r.tainted || r.boolean("active") || !r.boolean("has_unpublished_changes") {
 		t.Fatalf("state after the refused publish: %s", r.state)
 	}
-	id := r.str("id")
-
-	// The same configuration plans the publish again.
-	r.requirePlannedChange(bad)
+	first := r.str("id")
 
 	r.mustApply(welcomeAutomation("Welcome", nil))
-	requireCalls(t, api, "PATCH", "POST publish", "POST activate")
-	if r.str("id") != id || api.automation[id].Status != "active" {
-		t.Fatalf("after the fix: state %s, API %+v", r.state, api.automation[id])
+	requireCalls(t, api, "DELETE", "POST", "POST publish", "POST activate")
+	if _, ok := api.automation[first]; ok {
+		t.Fatal("the refused draft was not deleted")
+	}
+	if api.automation[r.str("id")].Status != "active" {
+		t.Fatalf("after the fix: %+v", api.automation[r.str("id")])
+	}
+}
+
+// An update whose publish the API refuses keeps the written draft in state
+// as unpublished, so the next apply publishes it, in place. The automation
+// keeps running its published version meanwhile.
+func TestAutomationUpdatePublishRefused(t *testing.T) {
+	api, url := newFakeAPI(t)
+	h := newProtoHarness(t, url)
+	r := h.resource("smtpfast_automation")
+	r.mustApply(welcomeAutomation("Welcome", nil))
+	id := r.str("id")
+	takeCalls(api)
+
+	bad := welcomeAutomation("Welcome", nil)
+	bad["steps"].([]map[string]any)[3]["config"] = `{"markdown":"No link","subject":"Tips"}`
+	requireErrorContaining(t, r.apply(bad), "Error publishing automation")
+	requireCalls(t, api, "PATCH", "POST publish")
+	if r.tainted || !r.boolean("has_unpublished_changes") || api.automation[id].Status != "active" || api.automation[id].Version != 1 {
+		t.Fatalf("after the refused publish: state %s, API %+v", r.state, api.automation[id])
+	}
+
+	// Paused in the dashboard meanwhile: no status change was pending, so
+	// the pause is kept while the fix is published.
+	manual := "manual"
+	api.automation[id].Status, api.automation[id].PausedReason = "paused", &manual
+	r.mustApply(welcomeAutomation("Welcome", nil))
+	requireCalls(t, api, "PATCH", "POST publish")
+	if a := api.automation[id]; a.Status != "paused" || a.Version != 2 || r.str("id") != id {
+		t.Fatalf("after the fix: state %s, API %+v", r.state, a)
 	}
 }
 
@@ -283,29 +314,38 @@ func TestAutomationActivationRefused(t *testing.T) {
 	h := newProtoHarness(t, url)
 	r := h.resource("smtpfast_automation")
 
+	// A refused activation on create: replaced on the next apply.
 	cfg := welcomeAutomation("Welcome", nil)
 	requireErrorContaining(t, r.apply(cfg), "allows 1 active automation")
-	if r.boolean("active") || r.str("status") != "draft" || r.boolean("has_unpublished_changes") {
+	if !r.tainted || r.boolean("active") || r.str("status") != "draft" || r.boolean("has_unpublished_changes") {
 		t.Fatalf("state after the refused activation: %s", r.state)
 	}
-	takeCalls(api)
+	api.automation["aut_other"].Status = "paused"
+	r.mustApply(cfg)
+	requireCalls(t, api, "POST", "POST publish", "POST activate", "DELETE", "POST", "POST publish", "POST activate")
 
-	// Once a slot is free, the next apply activates it and only that.
+	// A refused activation on update stays pending: the next plan
+	// activates it, and only that, even with active omitted.
+	id := r.str("id")
+	off := welcomeAutomation("Welcome", map[string]any{"active": false})
+	r.mustApply(off)
+	api.automation["aut_other"].Status = "active"
+	takeCalls(api)
+	on := welcomeAutomation("Welcome", map[string]any{"active": true})
+	requireErrorContaining(t, r.apply(on), "allows 1 active automation")
 	r.requirePlannedChange(cfg)
 	api.automation["aut_other"].Status = "paused"
 	r.mustApply(cfg)
-	requireCalls(t, api, "POST activate")
-
-	// Paused in the dashboard afterwards: kept.
-	a := api.automation[r.str("id")]
-	manual := "manual"
-	a.Status, a.PausedReason = "paused", &manual
-	r.requireEmptyPlan(cfg)
+	requireCalls(t, api, "POST activate", "POST activate")
+	if r.str("id") != id || api.automation[id].Status != "active" {
+		t.Fatalf("after the retry: state %s, API %+v", r.state, api.automation[id])
+	}
 
 	// A pause for a suspension is lifted by support only.
 	suspended := "account_suspended"
+	a := api.automation[id]
 	a.Status, a.PausedReason = "paused", &suspended
-	requireErrorContaining(t, r.apply(welcomeAutomation("Welcome", map[string]any{"active": true})), "Contact support")
+	requireErrorContaining(t, r.apply(on), "Contact support")
 }
 
 // The activation a failed apply wanted, done in the dashboard instead, is no
@@ -313,12 +353,13 @@ func TestAutomationActivationRefused(t *testing.T) {
 func TestAutomationPendingActivationDoneElsewhere(t *testing.T) {
 	api, url := newFakeAPI(t)
 	api.automationLimit = 1
-	api.automation["aut_other"] = &fakeAutomation{ID: "aut_other", Status: "active"}
 	h := newProtoHarness(t, url)
 	r := h.resource("smtpfast_automation")
-	cfg := welcomeAutomation("Welcome", nil)
-	requireErrorContaining(t, r.apply(cfg), "allows 1 active automation")
+	r.mustApply(welcomeAutomation("Welcome", map[string]any{"active": false}))
+	api.automation["aut_other"] = &fakeAutomation{ID: "aut_other", Status: "active"}
+	requireErrorContaining(t, r.apply(welcomeAutomation("Welcome", map[string]any{"active": true})), "allows 1 active automation")
 
+	cfg := welcomeAutomation("Welcome", nil)
 	a := api.automation[r.str("id")]
 	api.automation["aut_other"].Status = "paused"
 	a.Status = "active"
@@ -327,6 +368,85 @@ func TestAutomationPendingActivationDoneElsewhere(t *testing.T) {
 	manual := "manual"
 	a.Status, a.PausedReason = "paused", &manual
 	r.requireEmptyPlan(cfg)
+}
+
+// A saved plan applied after the draft changed in the dashboard does not
+// publish that change.
+func TestAutomationSavedPlanDraftChanged(t *testing.T) {
+	api, url := newFakeAPI(t)
+	h := newProtoHarness(t, url)
+	r := h.resource("smtpfast_automation")
+	r.mustApply(welcomeAutomation("Welcome", nil))
+	a := api.automation[r.str("id")]
+	takeCalls(api)
+
+	renamed := welcomeAutomation("Welcome", map[string]any{"name": "Welcome emails"})
+	p := r.plan(renamed)
+	requireNoDiags(t, "plan", p.diags)
+
+	edited := fakeCopyJSON(a.Draft)
+	edited["steps"].([]any)[1].(map[string]any)["config"].(map[string]any)["subject"] = "Edited after the plan"
+	a.Draft, a.Unpublished = edited, true
+
+	requireErrorContaining(t, r.applyPlan(renamed, p), "changed outside Terraform after the plan")
+	requireCalls(t, api, "PATCH")
+	if a.Version != 1 {
+		t.Fatalf("the dashboard edit was published: version %d", a.Version)
+	}
+	// The next plan shows the edit, and applying it puts the configuration back.
+	r.requirePlannedChange(renamed)
+	if !strings.Contains(r.str("steps.1.config"), "Edited after the plan") {
+		t.Fatalf("refresh did not show the edit: %s", r.str("steps.1.config"))
+	}
+	r.mustApply(renamed)
+	requireCalls(t, api, "PATCH", "POST publish")
+}
+
+// A saved plan applied after a pause in the dashboard does not resume it.
+func TestAutomationSavedPlanStatusChanged(t *testing.T) {
+	api, url := newFakeAPI(t)
+	h := newProtoHarness(t, url)
+	r := h.resource("smtpfast_automation")
+	r.mustApply(welcomeAutomation("Welcome", nil))
+	a := api.automation[r.str("id")]
+	takeCalls(api)
+
+	changed := welcomeAutomation("Welcome back", nil)
+	p := r.plan(changed)
+	requireNoDiags(t, "plan", p.diags)
+	manual := "manual"
+	a.Status, a.PausedReason = "paused", &manual
+
+	requireErrorContaining(t, r.applyPlan(changed, p), "paused or started since the plan")
+	requireCalls(t, api, "PATCH")
+	if a.Status != "paused" {
+		t.Fatalf("status = %s, want paused", a.Status)
+	}
+	// The written draft is published on the next apply; the pause is kept.
+	r.mustApply(changed)
+	requireCalls(t, api, "POST publish")
+	if a.Status != "paused" || a.Version != 2 {
+		t.Fatalf("after the next apply: %+v", a)
+	}
+}
+
+// A team whose automations are turned off answers 404 everywhere. That is
+// not a deleted automation: state is kept and the refresh and destroy fail.
+func TestAutomationsTurnedOffLater(t *testing.T) {
+	api, url := newFakeAPI(t)
+	h := newProtoHarness(t, url)
+	r := h.resource("smtpfast_automation")
+	r.mustApply(welcomeAutomation("Welcome", nil))
+
+	api.automationsOff = true
+	requireErrorContaining(t, r.refresh(), "Automations are not available to this team")
+	if r.state.IsNull() {
+		t.Fatal("state dropped")
+	}
+	requireErrorContaining(t, r.destroy(), "Automations are not available to this team")
+	if r.state.IsNull() {
+		t.Fatal("state dropped by a destroy that did nothing")
+	}
 }
 
 func TestAutomationsOff(t *testing.T) {
@@ -381,6 +501,10 @@ func TestAutomationValidation(t *testing.T) {
 			requireErrorContaining(t, r.validate(cfg), tc.want)
 		})
 	}
+
+	cfg0 := welcomeAutomation("Welcome", nil)
+	cfg0["steps"].([]map[string]any)[2]["config"] = `{"duration":"2 days"}}`
+	requireErrorContaining(t, r.validate(cfg0), "must be a JSON object")
 
 	// An unknown step type (from another resource) is checked at apply.
 	cfg := welcomeAutomation("Welcome", nil)

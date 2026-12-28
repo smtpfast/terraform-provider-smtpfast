@@ -4,9 +4,10 @@ page_title: "smtpfast_automation Resource - smtpfast"
 subcategory: ""
 description: |-
   An automation: a trigger and the steps that follow it, such as a welcome series for a signup form (Resend-compatible steps and connections). Available to teams with automations turned on.
-  An automation has a draft and a published version, and runs use the published one. Every apply writes the draft and publishes it, which checks it in full (a subject, a body with {{unsubscribe_url}} and a verified sender for every email; segments, topics, forms and templates of this team). With active = true (the default on create) the apply then activates it, and from then on it emails real people. Runs already in progress keep the version they started with; new runs use the new one.
-  A change made outside Terraform (in the dashboard or through the API) shows up in the next plan, and so does a draft saved there but not published: the apply publishes it again. Pausing in the dashboard is kept while active is omitted from the configuration.
-  Destroying deletes the automation when it never ran. One that has run is paused and archived instead: its live runs exit, and it stays in SMTPfast, read-only, with its runs and numbers. An automation archived outside Terraform is planned again as a new one.
+  An automation has a draft and a published version, and runs use the published one. An apply that changes the steps, connections or settings writes the draft and publishes it, which checks it in full (a subject, a body with {{unsubscribe_url}} and a verified sender for every email; segments, topics, forms and templates of this team). A new automation is then activated unless active = false, and from then on it emails real people. Runs already in progress keep the version they started with; new runs use the new one.
+  A change made outside Terraform (in the dashboard or through the API) shows up in the next plan, and so does a draft saved there but not published: the apply publishes it again. A pause or start made there is kept while active is omitted from the configuration. An apply whose plan was made before such a change stops with an error instead of publishing the change or undoing the pause.
+  When a create fails at the publish or the activation, Terraform marks the new draft tainted and the next apply replaces it. A failed update is finished in place by the next apply.
+  Destroying deletes an automation that was never activated. One that was is paused and archived instead: its live runs exit, and it stays in SMTPfast, read-only, with its runs and numbers. An automation archived outside Terraform is planned again as a new one.
   Needs a provider API key with the email:send and email:read scopes and no inbox, recipient, send or domain limits.
 ---
 
@@ -14,11 +15,13 @@ description: |-
 
 An automation: a trigger and the steps that follow it, such as a welcome series for a signup form (Resend-compatible steps and connections). Available to teams with automations turned on.
 
-An automation has a draft and a published version, and runs use the published one. Every apply writes the draft and publishes it, which checks it in full (a subject, a body with `{{unsubscribe_url}}` and a verified sender for every email; segments, topics, forms and templates of this team). With `active = true` (the default on create) the apply then activates it, and from then on it emails real people. Runs already in progress keep the version they started with; new runs use the new one.
+An automation has a draft and a published version, and runs use the published one. An apply that changes the steps, connections or settings writes the draft and publishes it, which checks it in full (a subject, a body with `{{unsubscribe_url}}` and a verified sender for every email; segments, topics, forms and templates of this team). A new automation is then activated unless `active = false`, and from then on it emails real people. Runs already in progress keep the version they started with; new runs use the new one.
 
-A change made outside Terraform (in the dashboard or through the API) shows up in the next plan, and so does a draft saved there but not published: the apply publishes it again. Pausing in the dashboard is kept while `active` is omitted from the configuration.
+A change made outside Terraform (in the dashboard or through the API) shows up in the next plan, and so does a draft saved there but not published: the apply publishes it again. A pause or start made there is kept while `active` is omitted from the configuration. An apply whose plan was made before such a change stops with an error instead of publishing the change or undoing the pause.
 
-Destroying deletes the automation when it never ran. One that has run is paused and archived instead: its live runs exit, and it stays in SMTPfast, read-only, with its runs and numbers. An automation archived outside Terraform is planned again as a new one.
+When a create fails at the publish or the activation, Terraform marks the new draft tainted and the next apply replaces it. A failed update is finished in place by the next apply.
+
+Destroying deletes an automation that was never activated. One that was is paused and archived instead: its live runs exit, and it stays in SMTPfast, read-only, with its runs and numbers. An automation archived outside Terraform is planned again as a new one.
 
 Needs a provider API key with the `email:send` and `email:read` scopes and no inbox, recipient, send or domain limits.
 
@@ -36,7 +39,7 @@ resource "smtpfast_topic" "product_updates" {
 
 # A welcome series: when someone confirms the newsletter form, send a welcome
 # email, wait two days, then send tips to those who did not click through.
-# Every apply publishes the automation, and it runs from the first apply.
+# The apply publishes the automation and activates it.
 resource "smtpfast_automation" "welcome" {
   name        = "Welcome series"
   description = "Two emails for new subscribers."
@@ -70,7 +73,7 @@ resource "smtpfast_automation" "welcome" {
       type = "send_email"
       config = jsonencode({
         subject  = "Three tips to get started"
-        markdown = file("${path.module}/tips.md") # or template_id = smtpfast_template.tips.id
+        markdown = "Here is how to get the most out of Acme.\n\n[Unsubscribe]({{unsubscribe_url}})"
       })
     },
   ]
@@ -143,7 +146,7 @@ resource "smtpfast_automation" "win_back" {
 
 - `activated_at` (String) When the automation was first activated (RFC 3339), or null.
 - `created_at` (String) Creation timestamp (RFC 3339).
-- `has_unpublished_changes` (Boolean) Whether the draft differs from the published version. Terraform publishes after every apply, so this is `false` unless the draft was changed outside Terraform.
+- `has_unpublished_changes` (Boolean) Whether the draft differs from the published version. `false` after a successful apply; a draft changed outside Terraform, or a failed publish, makes it `true`, and the next apply publishes.
 - `id` (String) Unique identifier of the automation.
 - `paused_reason` (String) Why a paused automation is paused, such as `manual`, or null. A pause for a suspension is lifted by support only.
 - `published_version` (Number) Number of the published version that new runs use, or null before the first publish.
@@ -182,7 +185,8 @@ Import is supported using the following syntax:
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-# Import by automation id. The first apply after an import writes the
-# configured steps and settings and publishes them once.
+# Import by automation id. Where the configuration writes a step or the
+# settings differently from how SMTPfast stores them (for example without a
+# default SMTPfast adds), the first apply writes and publishes them once.
 terraform import smtpfast_automation.welcome aut_abc123
 ```

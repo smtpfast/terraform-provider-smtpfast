@@ -9,7 +9,7 @@ resource "smtpfast_topic" "product_updates" {
 
 # A welcome series: when someone confirms the newsletter form, send a welcome
 # email, wait two days, then send tips to those who did not click through.
-# Every apply publishes the automation, and it runs from the first apply.
+# The apply publishes the automation and activates it.
 resource "smtpfast_automation" "welcome" {
   name        = "Welcome series"
   description = "Two emails for new subscribers."
@@ -43,7 +43,7 @@ resource "smtpfast_automation" "welcome" {
       type = "send_email"
       config = jsonencode({
         subject  = "Three tips to get started"
-        markdown = file("${path.module}/tips.md") # or template_id = smtpfast_template.tips.id
+        markdown = "Here is how to get the most out of Acme.\n\n[Unsubscribe]({{unsubscribe_url}})"
       })
     },
   ]

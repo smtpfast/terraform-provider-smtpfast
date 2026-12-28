@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/smtpfast/terraform-provider-smtpfast/internal/client"
 )
@@ -114,13 +115,14 @@ func (r *automationResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "An automation: a trigger and the steps that follow it, such as a welcome series for a signup form (Resend-compatible steps and connections). " +
 			"Available to teams with automations turned on.\n\n" +
-			"An automation has a draft and a published version, and runs use the published one. Every apply writes the draft and publishes it, " +
+			"An automation has a draft and a published version, and runs use the published one. An apply that changes the steps, connections or settings writes the draft and publishes it, " +
 			"which checks it in full (a subject, a body with `{{unsubscribe_url}}` and a verified sender for every email; segments, topics, forms and templates of this team). " +
-			"With `active = true` (the default on create) the apply then activates it, and from then on it emails real people. " +
+			"A new automation is then activated unless `active = false`, and from then on it emails real people. " +
 			"Runs already in progress keep the version they started with; new runs use the new one.\n\n" +
 			"A change made outside Terraform (in the dashboard or through the API) shows up in the next plan, and so does a draft saved there but not published: the apply publishes it again. " +
-			"Pausing in the dashboard is kept while `active` is omitted from the configuration.\n\n" +
-			"Destroying deletes the automation when it never ran. One that has run is paused and archived instead: its live runs exit, and it stays in SMTPfast, read-only, with its runs and numbers. " +
+			"A pause or start made there is kept while `active` is omitted from the configuration. An apply whose plan was made before such a change stops with an error instead of publishing the change or undoing the pause.\n\n" +
+			"When a create fails at the publish or the activation, Terraform marks the new draft tainted and the next apply replaces it. A failed update is finished in place by the next apply.\n\n" +
+			"Destroying deletes an automation that was never activated. One that was is paused and archived instead: its live runs exit, and it stays in SMTPfast, read-only, with its runs and numbers. " +
 			"An automation archived outside Terraform is planned again as a new one.\n\n" +
 			"Needs a provider API key with the `email:send` and `email:read` scopes and no inbox, recipient, send or domain limits.",
 		Attributes: map[string]schema.Attribute{
@@ -216,7 +218,7 @@ func (r *automationResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed:            true,
 			},
 			"has_unpublished_changes": schema.BoolAttribute{
-				MarkdownDescription: "Whether the draft differs from the published version. Terraform publishes after every apply, so this is `false` unless the draft was changed outside Terraform.",
+				MarkdownDescription: "Whether the draft differs from the published version. `false` after a successful apply; a draft changed outside Terraform, or a failed publish, makes it `true`, and the next apply publishes.",
 				Computed:            true,
 			},
 			"activated_at": schema.StringAttribute{
@@ -244,14 +246,19 @@ func (r *automationResource) ValidateConfig(ctx context.Context, req resource.Va
 	if resp.Diagnostics.HasError() || steps.IsNull() || steps.IsUnknown() {
 		return
 	}
-	var models []automationStepModel
-	resp.Diagnostics.Append(steps.ElementsAs(ctx, &models, true)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
 	seen := map[string]bool{}
 	triggers, allTypesKnown := 0, true
-	for i, s := range models {
+	for i, elem := range steps.Elements() {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsUnknown() || obj.IsNull() {
+			allTypesKnown = false
+			continue
+		}
+		var s automationStepModel
+		resp.Diagnostics.Append(obj.As(ctx, &s, basetypes.ObjectAsOptions{UnhandledUnknownAsEmpty: true})...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 		if !s.Key.IsUnknown() && !s.Key.IsNull() {
 			if seen[s.Key.ValueString()] {
 				resp.Diagnostics.AddAttributeError(path.Root("steps").AtListIndex(i).AtName("key"), "Duplicate step key",
@@ -272,9 +279,9 @@ func (r *automationResource) ValidateConfig(ctx context.Context, req resource.Va
 	}
 }
 
-// ModifyPlan plans has_unpublished_changes as false, since every apply
-// publishes. A draft saved outside Terraform but not published therefore
-// plans an update that publishes it.
+// ModifyPlan plans has_unpublished_changes as false, since an apply always
+// leaves the draft published. A draft saved outside Terraform but not
+// published therefore plans an update that publishes it.
 func (r *automationResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -345,9 +352,10 @@ func (r *automationResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	// The automation exists now: record it as an unpublished draft before
-	// anything else can fail, so it is never left unmanaged and the next
-	// plan publishes and activates it again.
+	// The automation exists now: record it before anything else can fail,
+	// so it is never left unmanaged. After a failed publish or activation
+	// Terraform marks it tainted, and the next apply replaces the draft
+	// (never activated, so it is deleted outright).
 	resp.Diagnostics.Append(saveAutomationBaseline(ctx, resp.Private, a)...)
 	setAutomationComputed(a, &plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
@@ -355,11 +363,7 @@ func (r *automationResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, &wantActive)...)
-	a, ok := r.publishAndSetStatus(ctx, a, wantActive, &resp.Diagnostics)
-	if ok {
-		resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, nil)...)
-	}
+	a, _ = r.publishAndSetStatus(ctx, a, wantActive, &resp.Diagnostics)
 	setAutomationComputed(a, &plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
@@ -404,11 +408,13 @@ func (r *automationResource) Read(ctx context.Context, req resource.ReadRequest,
 
 	a, err := r.client.GetAutomation(ctx, state.ID.ValueString())
 	if err != nil {
-		if client.IsNotFound(err) {
+		if client.IsNotFound(err) && r.automationsAvailable(ctx, state.ID.ValueString(), &resp.Diagnostics) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error reading automation", automationError(err))
+		if !resp.Diagnostics.HasError() {
+			resp.Diagnostics.AddError("Error reading automation", automationError(err))
+		}
 		return
 	}
 	if a.Status == "archived" {
@@ -417,15 +423,8 @@ func (r *automationResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	baselineJSON, diags := req.Private.GetKey(ctx, automationDefinitionKey)
+	baseline, diags := loadAutomationBaseline(ctx, req.Private)
 	resp.Diagnostics.Append(diags...)
-	var baseline *client.AutomationDefinition
-	if len(baselineJSON) > 0 {
-		var b client.AutomationDefinition
-		if json.Unmarshal(baselineJSON, &b) == nil {
-			baseline = &b
-		}
-	}
 
 	resp.Diagnostics.Append(setAutomationDefinition(ctx, a, baseline, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -437,11 +436,8 @@ func (r *automationResource) Read(ctx context.Context, req resource.ReadRequest,
 	resp.Diagnostics.Append(saveAutomationBaseline(ctx, resp.Private, a)...)
 	// A status an earlier apply could not reach, reached since (in the
 	// dashboard, say), is no longer pending.
-	if raw, d := req.Private.GetKey(ctx, automationPendingActiveKey); !d.HasError() && len(raw) > 0 {
-		var want bool
-		if json.Unmarshal(raw, &want) != nil || want == state.Active.ValueBool() {
-			resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, nil)...)
-		}
+	if pending, _ := loadPendingActive(ctx, req.Private); pending != nil && *pending == state.Active.ValueBool() {
+		resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, nil)...)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
@@ -450,6 +446,12 @@ func (r *automationResource) Update(ctx context.Context, req resource.UpdateRequ
 	var plan, state automationResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	var configActive types.Bool
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("active"), &configActive)...)
+	baseline, diags := loadAutomationBaseline(ctx, req.Private)
+	resp.Diagnostics.Append(diags...)
+	pending, diags := loadPendingActive(ctx, req.Private)
+	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -479,14 +481,6 @@ func (r *automationResource) Update(ctx context.Context, req resource.UpdateRequ
 			return
 		}
 		a = updated
-		// Record the written draft before publishing, so a failed publish
-		// leaves state that plans the publish again.
-		resp.Diagnostics.Append(saveAutomationBaseline(ctx, resp.Private, a)...)
-		setAutomationComputed(a, &plan)
-		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
 	} else {
 		current, err := r.client.GetAutomation(ctx, id)
 		if err != nil {
@@ -496,7 +490,43 @@ func (r *automationResource) Update(ctx context.Context, req resource.UpdateRequ
 		a = current
 	}
 
-	resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, &wantActive)...)
+	// Without a new draft, the draft must still be the one the plan saw:
+	// publishing an edit made since then would put it live unreviewed.
+	if !definitionChanged && baseline != nil && !sameAutomationDefinition(&a.AutomationDefinition, baseline) {
+		setAutomationComputed(a, &plan)
+		plan.Active = state.Active
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+		resp.Diagnostics.AddError("Automation changed since the plan",
+			"The automation's steps, connections or settings were changed outside Terraform after the plan, so Terraform did not publish it. "+
+				"Run terraform plan again to see the change.")
+		return
+	}
+	resp.Diagnostics.Append(saveAutomationBaseline(ctx, resp.Private, a)...)
+
+	// With active omitted, the plan kept the status Terraform last read. A
+	// pause or start made since then is not undone.
+	if configActive.IsNull() && pending == nil && state.Active.ValueBool() != (a.Status == "active") {
+		setAutomationComputed(a, &plan)
+		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+		resp.Diagnostics.AddError("Automation paused or started since the plan",
+			fmt.Sprintf("The automation is now %s. Terraform kept that and published nothing. Run terraform plan again, or set active in the configuration.", a.Status))
+		return
+	}
+
+	// Record the written draft, and any status change still to make, before
+	// publishing: a failed publish or status change leaves state that plans
+	// them again.
+	setAutomationComputed(a, &plan)
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+	if wantActive != (a.Status == "active") {
+		resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, &wantActive)...)
+	} else {
+		resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, nil)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	a, ok := r.publishAndSetStatus(ctx, a, wantActive, &resp.Diagnostics)
 	if ok {
 		resp.Diagnostics.Append(setPendingActive(ctx, resp.Private, nil)...)
@@ -514,7 +544,11 @@ func (r *automationResource) Delete(ctx context.Context, req resource.DeleteRequ
 	id := state.ID.ValueString()
 
 	err := r.client.DeleteAutomation(ctx, id)
-	if err == nil || client.IsNotFound(err) {
+	if err == nil {
+		return
+	}
+	if client.IsNotFound(err) {
+		r.automationsAvailable(ctx, id, &resp.Diagnostics)
 		return
 	}
 	if client.ErrorCode(err) != client.AutomationNotDeletableCode {
@@ -522,13 +556,10 @@ func (r *automationResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 
-	// It has run: SMTPfast keeps it with its runs and numbers. Pause it if
+	// It was activated: SMTPfast keeps it with its runs and numbers. Pause it if
 	// needed, then archive it, which ends every live run.
 	a, err := r.client.GetAutomation(ctx, id)
 	if err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
 		resp.Diagnostics.AddError("Error reading automation", automationError(err))
 		return
 	}
@@ -545,12 +576,72 @@ func (r *automationResource) Delete(ctx context.Context, req resource.DeleteRequ
 		}
 	}
 	resp.Diagnostics.AddWarning("Automation archived, not deleted",
-		fmt.Sprintf("Automation %s has run, so SMTPfast cannot delete it outright. Terraform paused and archived it: its live runs exited, and it stays read-only with its runs and numbers. "+
+		fmt.Sprintf("Automation %s was activated, so SMTPfast cannot delete it outright. Terraform paused and archived it: its live runs exited, and it stays read-only with its runs and numbers. "+
 			"Delete it in the dashboard to remove those too.", id))
 }
 
 func (r *automationResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// automationsAvailable tells a deleted automation from a team without
+// automations, which answers 404 to every automation call. It returns true
+// when the team has automations, so the 404 means id is gone, and adds an
+// error to diags otherwise.
+func (r *automationResource) automationsAvailable(ctx context.Context, id string, diags *diag.Diagnostics) bool {
+	err := r.client.CheckAutomations(ctx)
+	switch {
+	case err == nil:
+		return true
+	case client.IsNotFound(err):
+		diags.AddError("Automations are not available to this team",
+			fmt.Sprintf("SMTPfast answers 404 to every automation call for this team, so Terraform cannot tell whether automation %s still exists, and keeps it in state. "+
+				"This happens when automations are turned off for the team, or the provider's API key belongs to another team.", id))
+	default:
+		diags.AddError("Error checking automations", automationError(err))
+	}
+	return false
+}
+
+func loadAutomationBaseline(ctx context.Context, private privateGetter) (*client.AutomationDefinition, diag.Diagnostics) {
+	raw, diags := private.GetKey(ctx, automationDefinitionKey)
+	if diags.HasError() || len(raw) == 0 {
+		return nil, diags
+	}
+	var b client.AutomationDefinition
+	if json.Unmarshal(raw, &b) != nil {
+		return nil, diags
+	}
+	return &b, diags
+}
+
+func loadPendingActive(ctx context.Context, private privateGetter) (*bool, diag.Diagnostics) {
+	raw, diags := private.GetKey(ctx, automationPendingActiveKey)
+	if diags.HasError() || len(raw) == 0 {
+		return nil, diags
+	}
+	var want bool
+	if json.Unmarshal(raw, &want) != nil {
+		return nil, diags
+	}
+	return &want, diags
+}
+
+func sameAutomationDefinition(a, b *client.AutomationDefinition) bool {
+	if len(a.Steps) != len(b.Steps) || len(a.Connections) != len(b.Connections) || !jsonEqual(a.Settings, b.Settings) {
+		return false
+	}
+	for i := range a.Steps {
+		if !sameAutomationStep(a.Steps[i], b.Steps[i]) {
+			return false
+		}
+	}
+	for i := range a.Connections {
+		if a.Connections[i] != b.Connections[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // setPendingActive records the active value an apply is working towards, or
@@ -590,10 +681,8 @@ func (automationActiveModifier) PlanModifyBool(ctx context.Context, req planmodi
 	if req.Private == nil {
 		return
 	}
-	raw, diags := req.Private.GetKey(ctx, automationPendingActiveKey)
-	var want bool
-	if !diags.HasError() && len(raw) > 0 && json.Unmarshal(raw, &want) == nil {
-		resp.PlanValue = types.BoolValue(want)
+	if pending, _ := loadPendingActive(ctx, req.Private); pending != nil {
+		resp.PlanValue = types.BoolValue(*pending)
 	}
 }
 
@@ -744,14 +833,14 @@ func isDefaultAutomationSettings(raw json.RawMessage) bool {
 }
 
 func decodeJSON(raw []byte) (any, error) {
+	if !json.Valid(raw) {
+		return nil, errors.New("not valid JSON")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
-	}
-	if dec.More() {
-		return nil, errors.New("unexpected data after the JSON value")
 	}
 	return v, nil
 }

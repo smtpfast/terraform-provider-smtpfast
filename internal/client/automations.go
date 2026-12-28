@@ -132,6 +132,12 @@ func (c *Client) UpdateAutomation(ctx context.Context, id string, fields Automat
 	return &out, nil
 }
 
+// CheckAutomations lists one automation, to tell whether the team has
+// automations at all: teams without them get 404 from every automation call.
+func (c *Client) CheckAutomations(ctx context.Context) error {
+	return c.do(ctx, http.MethodGet, "/v1/automations?limit=1", nil, nil)
+}
+
 func (c *Client) automationAction(ctx context.Context, id, action string) (*Automation, error) {
 	var out Automation
 	if err := c.do(ctx, http.MethodPost, "/v1/automations/"+url.PathEscape(id)+"/"+action, nil, &out); err != nil {

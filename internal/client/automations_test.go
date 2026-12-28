@@ -157,3 +157,27 @@ func TestDeleteAutomationNotDeletable(t *testing.T) {
 		t.Fatalf("error = %v, want code %s", err, AutomationNotDeletableCode)
 	}
 }
+
+// CheckAutomations tells a team without automations (404 everywhere) from
+// one that has them.
+func TestCheckAutomations(t *testing.T) {
+	off := false
+	c := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/automations" || r.URL.Query().Get("limit") != "1" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		if off {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"Not found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","has_more":false,"data":[]}`))
+	})
+	if err := c.CheckAutomations(context.Background()); err != nil {
+		t.Fatalf("CheckAutomations: %v", err)
+	}
+	off = true
+	if err := c.CheckAutomations(context.Background()); !IsNotFound(err) {
+		t.Fatalf("CheckAutomations with automations off = %v, want a 404", err)
+	}
+}
