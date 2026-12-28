@@ -42,7 +42,7 @@ func (p *smtpfastProvider) Metadata(_ context.Context, _ provider.MetadataReques
 func (p *smtpfastProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "The SMTPfast provider manages resources on [SMTPfast](https://smtpfa.st), a transactional email API: sending domains, API keys, webhooks, templates, " +
-			"inboxes and their labels, contact properties, segments, signup forms, and the team's members and invitations.\n\n" +
+			"inboxes and their labels, contact properties, segments, topics, signup forms, automations, and the team's members and invitations.\n\n" +
 			"Each resource needs the provider's API key to hold the scopes its page lists. A key created without scopes gets the default set, which does not include " +
 			"`apikey:manage`, `inbound:read`, `team:read` or `team:manage`: managing `smtpfast_api_key`, `smtpfast_inbox`, `smtpfast_inbox_label`, `smtpfast_team_invite` " +
 			"and `smtpfast_team_member` needs a key created with them.\n\n" +
@@ -110,9 +110,11 @@ func (p *smtpfastProvider) Resources(_ context.Context) []func() resource.Resour
 		NewContactPropertyResource,
 		NewInboxLabelResource,
 		NewSegmentResource,
+		NewTopicResource,
 		NewSignupFormResource,
 		NewTeamInviteResource,
 		NewTeamMemberResource,
+		NewAutomationResource,
 	}
 }
 
@@ -120,5 +122,6 @@ func (p *smtpfastProvider) DataSources(_ context.Context) []func() datasource.Da
 	return []func() datasource.DataSource{
 		NewDomainDataSource,
 		NewSegmentDataSource,
+		NewTopicDataSource,
 	}
 }

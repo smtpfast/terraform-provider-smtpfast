@@ -1405,3 +1405,275 @@ func TestPlanApplyTeamMemberFailedAdoptionLeavesNoState(t *testing.T) {
 		},
 	})
 }
+
+func TestPlanApplyTopic(t *testing.T) {
+	skipWithoutTerraform(t)
+	api, url := newFakeAPI(t)
+	provider := fakeProviderConfig(url)
+	const name = "smtpfast_topic.test"
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: provider + `resource "smtpfast_topic" "test" {
+  name                        = "Product updates"
+  description                 = "New features, about once a month"
+  default_subscription        = "opt_out"
+  subscribe_existing_contacts = true
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "visibility", "private"),
+					resource.TestCheckResourceAttr(name, "subscribe_existing_contacts", "true"),
+					resource.TestCheckResourceAttrSet(name, "created_at"),
+				),
+			},
+			{
+				// Renamed and made public in place; the removed description is cleared.
+				Config: provider + `resource "smtpfast_topic" "test" {
+  name                 = "News"
+  default_subscription = "opt_out"
+  visibility           = "public"
+}
+
+data "smtpfast_topic" "by_name" {
+  name = smtpfast_topic.test.name
+}
+
+data "smtpfast_topic" "by_id" {
+  id = smtpfast_topic.test.id
+}`,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "name", "News"),
+					resource.TestCheckNoResourceAttr(name, "description"),
+					resource.TestCheckResourceAttr(name, "visibility", "public"),
+					resource.TestCheckResourceAttrPair("data.smtpfast_topic.by_name", "id", name, "id"),
+					resource.TestCheckResourceAttr("data.smtpfast_topic.by_id", "default_subscription", "opt_out"),
+				),
+			},
+			{
+				ResourceName:            name,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"subscribe_existing_contacts"},
+			},
+			{
+				// Changing the default subscription replaces the topic.
+				Config: provider + `resource "smtpfast_topic" "test" {
+  name                 = "News"
+  default_subscription = "opt_in"
+  visibility           = "public"
+}`,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionDestroyBeforeCreate)},
+				},
+				Check: resource.TestCheckResourceAttr(name, "default_subscription", "opt_in"),
+			},
+			{
+				// Deleted in the dashboard: Terraform plans it again.
+				PreConfig: func() {
+					for id := range api.topics {
+						delete(api.topics, id)
+					}
+				},
+				Config: provider + `resource "smtpfast_topic" "test" {
+  name                 = "News"
+  default_subscription = "opt_in"
+  visibility           = "public"
+}`,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+func TestPlanApplyTopicValidation(t *testing.T) {
+	skipWithoutTerraform(t)
+	_, url := newFakeAPI(t)
+	provider := fakeProviderConfig(url)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: provider + `resource "smtpfast_topic" "test" {
+  name                        = "News"
+  default_subscription        = "opt_in"
+  subscribe_existing_contacts = true
+}`,
+				ExpectError: regexp.MustCompile(`needs default_subscription`),
+			},
+			{
+				Config:      provider + `data "smtpfast_topic" "test" { name = "Nobody" }`,
+				ExpectError: regexp.MustCompile(`No topic named`),
+			},
+		},
+	})
+}
+
+// testAutomationConfig writes its step configs the way the API stores them,
+// so an import reads back exactly the configured text.
+func testAutomationConfig(subject, extra string) string {
+	return `resource "smtpfast_topic" "news" {
+  name                 = "News"
+  default_subscription = "opt_out"
+}
+
+resource "smtpfast_automation" "test" {
+  name = "Welcome series"
+` + extra + `
+  steps = [
+    { key = "trigger", type = "trigger", config = jsonencode({ type = "form_confirmed", form_id = "form_1" }) },
+    {
+      key  = "welcome"
+      type = "send_email"
+      config = jsonencode({
+        subject        = "` + subject + `"
+        markdown       = "Thanks for joining.\n\n[Unsubscribe]({{unsubscribe_url}})"
+        max_late_hours = 72
+        topic_id       = smtpfast_topic.news.id
+      })
+    },
+    { key = "wait", type = "delay", config = jsonencode({ duration = "2 days" }) },
+  ]
+
+  connections = [
+    { from = "trigger", to = "welcome" },
+    { from = "welcome", to = "wait" },
+  ]
+}
+`
+}
+
+func TestPlanApplyAutomation(t *testing.T) {
+	skipWithoutTerraform(t)
+	api, url := newFakeAPI(t)
+	provider := fakeProviderConfig(url)
+	const name = "smtpfast_automation.test"
+	each := func(fn func(a *fakeAutomation)) func() {
+		return func() {
+			for _, a := range api.automation {
+				fn(a)
+			}
+		}
+	}
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// Created, published and activated in one apply.
+				Config: provider + testAutomationConfig("Welcome to Acme", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "active", "true"),
+					resource.TestCheckResourceAttr(name, "status", "active"),
+					resource.TestCheckResourceAttr(name, "published_version", "1"),
+					resource.TestCheckResourceAttr(name, "has_unpublished_changes", "false"),
+					resource.TestCheckResourceAttr(name, "connections.0.type", "default"),
+					resource.TestCheckNoResourceAttr(name, "settings"),
+					resource.TestCheckResourceAttrSet(name, "activated_at"),
+				),
+			},
+			{
+				// A changed email is published as a new version.
+				Config: provider + testAutomationConfig("Welcome aboard", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "published_version", "2"),
+					resource.TestCheckResourceAttr(name, "status", "active"),
+				),
+			},
+			{
+				// An edit saved in the dashboard but not published is drift.
+				PreConfig: each(func(a *fakeAutomation) {
+					a.Draft["steps"].([]any)[1].(map[string]any)["config"].(map[string]any)["subject"] = "Edited in the dashboard"
+					a.Unpublished = true
+				}),
+				Config:             provider + testAutomationConfig("Welcome aboard", ""),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				// Applying writes the configuration back and publishes it.
+				Config: provider + testAutomationConfig("Welcome aboard", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "published_version", "3"),
+					resource.TestCheckResourceAttr(name, "has_unpublished_changes", "false"),
+				),
+			},
+			{
+				// Import reads back exactly the configured text.
+				ResourceName:      name,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				// Paused in the dashboard: kept while active is omitted.
+				PreConfig: each(func(a *fakeAutomation) {
+					manual := "manual"
+					a.Status, a.PausedReason = "paused", &manual
+				}),
+				Config:   provider + testAutomationConfig("Welcome aboard", ""),
+				PlanOnly: true,
+			},
+			{
+				// active = true resumes it.
+				Config: provider + testAutomationConfig("Welcome aboard", "  active = true\n"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "status", "active"),
+					resource.TestCheckNoResourceAttr(name, "paused_reason"),
+				),
+			},
+			{
+				// Settings in the configuration are kept as written.
+				Config: provider + testAutomationConfig("Welcome aboard", "  active = true\n  settings = jsonencode({ reentry = \"every_time\", from = \"Acme <hello@mail.example.com>\" })\n"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "settings", `{"from":"Acme \u003chello@mail.example.com\u003e","reentry":"every_time"}`),
+					resource.TestCheckResourceAttr(name, "published_version", "4"),
+				),
+			},
+		},
+	})
+}
+
+func TestPlanApplyAutomationErrors(t *testing.T) {
+	skipWithoutTerraform(t)
+	_, url := newFakeAPI(t)
+	provider := fakeProviderConfig(url)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: provider + `resource "smtpfast_automation" "test" {
+  name  = "Two triggers"
+  steps = [
+    { key = "a", type = "trigger" },
+    { key = "b", type = "trigger" },
+  ]
+}`,
+				ExpectError: regexp.MustCompile(`Invalid steps`),
+			},
+			{
+				Config: provider + `resource "smtpfast_automation" "test" {
+  name  = "No unsubscribe link"
+  steps = [
+    { key = "trigger", type = "trigger" },
+    { key = "welcome", type = "send_email", config = jsonencode({ subject = "Hi", markdown = "Hello" }) },
+  ]
+  connections = [{ from = "trigger", to = "welcome" }]
+}`,
+				ExpectError: regexp.MustCompile(`Error publishing automation`),
+			},
+		},
+	})
+}

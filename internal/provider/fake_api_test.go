@@ -40,6 +40,8 @@ type fakeAPI struct {
 	members    map[string]*fakeMember
 	invites    map[string]*fakeInvite
 	links      map[string]*fakeLinkDomain
+	topics     map[string]*fakeTopic
+	automation map[string]*fakeAutomation
 
 	// callerRole is the team role of the API key's user ("owner", "admin" or
 	// "member"), and callerMemberID their membership. freeTeam turns off
@@ -55,6 +57,13 @@ type fakeAPI struct {
 	// conflictNextTemplateWrite simulates an edit made in the dashboard right
 	// before the next template update or publish arrives.
 	conflictNextTemplateWrite bool
+
+	// automationsOff answers 404 to every automation call, like a team
+	// without automations. automationLimit, when set, is how many automations
+	// may be active. automationCalls logs every automation call in order.
+	automationsOff  bool
+	automationLimit int
+	automationCalls []string
 }
 
 type fakeKey struct {
@@ -126,6 +135,21 @@ type fakeLinkDomain struct {
 	ID, Hostname, DomainID, Domain, Status, CreatedAt string
 }
 
+type fakeTopic struct {
+	ID, Name, DefaultSubscription, Visibility, CreatedAt, UpdatedAt string
+	Description                                                     *string
+}
+
+type fakeAutomation struct {
+	ID, Name, Status, CreatedAt, UpdatedAt string
+	Description, PausedReason, ActivatedAt *string
+	// Draft and Published hold steps, connections and settings as the API
+	// stores them. Published is nil before the first publish.
+	Draft, Published map[string]any
+	Version          int
+	Unpublished      bool
+}
+
 type fakeInvite struct {
 	ID, Email, Role, CreatedAt, ExpiresAt string
 	Accepted, Expired                     bool
@@ -148,6 +172,8 @@ func newFakeAPI(t *testing.T) (*fakeAPI, string) {
 		members:    map[string]*fakeMember{},
 		invites:    map[string]*fakeInvite{},
 		links:      map[string]*fakeLinkDomain{},
+		topics:     map[string]*fakeTopic{},
+		automation: map[string]*fakeAutomation{},
 		callerRole: "owner",
 
 		allowedRegions: []string{"eu-west-2", "eu-central-1"},
@@ -254,6 +280,15 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		f.serveSegments(w, r.Method, id, body)
 	case "link-domains":
 		f.serveLinkDomains(w, r.Method, id, body)
+	case "topics":
+		f.serveTopics(w, r.Method, id, body)
+	case "automations":
+		action := ""
+		if len(parts) > 2 {
+			action = parts[2]
+		}
+		f.automationCalls = append(f.automationCalls, strings.TrimSpace(r.Method+" "+action))
+		f.serveAutomations(w, r.Method, id, action, body)
 	case "team":
 		sub := ""
 		if len(parts) > 2 {
@@ -1304,5 +1339,405 @@ func (f *fakeAPI) serveLinkDomains(w http.ResponseWriter, method, id string, bod
 		writeJSON(w, http.StatusOK, map[string]any{"object": "link_domain", "id": l.ID, "deleted": true})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+	}
+}
+
+func (f *fakeAPI) serveTopics(w http.ResponseWriter, method, id string, body map[string]any) {
+	format := func(t *fakeTopic) map[string]any {
+		return map[string]any{"id": t.ID, "name": t.Name, "description": t.Description, "default_subscription": t.DefaultSubscription, "visibility": t.Visibility, "created_at": t.CreatedAt, "updated_at": t.UpdatedAt}
+	}
+	withObject := func(t *fakeTopic) map[string]any {
+		out := format(t)
+		out["object"] = "topic"
+		return out
+	}
+	apply := func(t *fakeTopic) string {
+		if v, ok := body["name"].(string); ok {
+			t.Name = strings.TrimSpace(v)
+		}
+		fakeNullable(body, "description", &t.Description, true)
+		if v, ok := body["visibility"]; ok {
+			s, _ := v.(string)
+			if s != "public" && s != "private" {
+				return "visibility must be public or private"
+			}
+			t.Visibility = s
+		}
+		return ""
+	}
+
+	switch {
+	case method == http.MethodGet && id == "":
+		rows := []map[string]any{}
+		for _, t := range f.topics {
+			rows = append(rows, format(t))
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i]["created_at"].(string) < rows[j]["created_at"].(string) })
+		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "has_more": false, "data": rows, "total": len(rows), "topic_limit": 50, "subscribed_contacts": 3})
+		return
+	case method == http.MethodPost && id == "":
+		name, _ := body["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		sub, _ := body["default_subscription"].(string)
+		if sub != "opt_in" && sub != "opt_out" {
+			writeError(w, http.StatusBadRequest, "default_subscription must be opt_in or opt_out")
+			return
+		}
+		t := &fakeTopic{ID: f.nextID("top"), DefaultSubscription: sub, Visibility: "private"}
+		if msg := apply(t); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		existing, _ := body["subscribe_existing_contacts"].(bool)
+		if existing && sub != "opt_out" {
+			writeError(w, http.StatusBadRequest, "subscribe_existing_contacts needs default_subscription opt_out")
+			return
+		}
+		t.CreatedAt = f.now()
+		t.UpdatedAt = t.CreatedAt
+		f.topics[t.ID] = t
+		out := withObject(t)
+		if existing {
+			out["subscribed_contacts"] = 3
+		}
+		writeJSON(w, http.StatusCreated, out)
+		return
+	}
+	t, ok := f.topics[id]
+	if !ok {
+		writeError(w, http.StatusNotFound, "Topic not found")
+		return
+	}
+	switch method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, withObject(t))
+	case http.MethodPatch:
+		if _, ok := body["default_subscription"]; ok {
+			writeError(w, http.StatusBadRequest, "default_subscription cannot be changed")
+			return
+		}
+		next := *t
+		if msg := apply(&next); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
+		next.UpdatedAt = f.now()
+		*t = next
+		writeJSON(w, http.StatusOK, withObject(t))
+	case http.MethodDelete:
+		for _, a := range f.automation {
+			if (a.Status == "active" || a.Status == "paused") && strings.Contains(fmt.Sprint(a.Published), t.ID) {
+				writeError(w, http.StatusConflict, "An active or paused automation uses this topic")
+				return
+			}
+		}
+		delete(f.topics, id)
+		writeJSON(w, http.StatusOK, map[string]any{"object": "topic", "id": id, "deleted": true})
+	}
+}
+
+// fakeAutomationDefinition normalises a definition the way the API stores
+// it (defaults added, connection types filled in) and returns the problems a
+// draft is refused for.
+func fakeAutomationDefinition(steps, connections, settings any) (map[string]any, []map[string]any) {
+	var issues []map[string]any
+	issue := func(path, code, msg string) {
+		issues = append(issues, map[string]any{"path": path, "code": code, "message": msg})
+	}
+	outSteps := []any{}
+	keys := map[string]bool{}
+	triggers := 0
+	rawSteps, _ := steps.([]any)
+	for i, raw := range rawSteps {
+		step, _ := raw.(map[string]any)
+		key, _ := step["key"].(string)
+		typ, _ := step["type"].(string)
+		cfg, _ := step["config"].(map[string]any)
+		if cfg == nil {
+			cfg = map[string]any{}
+		}
+		out := map[string]any{}
+		for k, v := range cfg {
+			out[k] = v
+		}
+		p := fmt.Sprintf("steps[%d]", i)
+		if keys[key] {
+			issue(p+".key", "duplicate_key", fmt.Sprintf("Two steps use the key %q", key))
+		}
+		keys[key] = true
+		switch typ {
+		case "trigger":
+			triggers++
+			if _, ok := out["type"]; !ok {
+				out["type"] = "manual"
+			}
+		case "send_email":
+			if _, ok := out["subject"]; !ok {
+				out["subject"] = ""
+			}
+			if _, ok := out["max_late_hours"]; !ok {
+				out["max_late_hours"] = 72
+			}
+		case "delay":
+			if d, _ := out["duration"].(string); strings.TrimSpace(d) == "" {
+				issue(p+".config.duration", "invalid_duration", `duration must look like "30 minutes", "2 hours" or "3 days"`)
+			}
+		case "wait_until":
+			if _, ok := out["timezone"]; !ok {
+				out["timezone"] = "contact"
+			}
+		}
+		outSteps = append(outSteps, map[string]any{"key": key, "type": typ, "config": out})
+	}
+	if triggers != 1 {
+		issue("steps", "trigger_count", "An automation has exactly one trigger step")
+	}
+	outConns := []any{}
+	rawConns, _ := connections.([]any)
+	for i, raw := range rawConns {
+		conn, _ := raw.(map[string]any)
+		from, _ := conn["from"].(string)
+		to, _ := conn["to"].(string)
+		typ, _ := conn["type"].(string)
+		if typ == "" {
+			typ = "default"
+		}
+		if !keys[from] || !keys[to] {
+			issue(fmt.Sprintf("connections[%d]", i), "unknown_step", "from and to must be step keys")
+		}
+		outConns = append(outConns, map[string]any{"from": from, "to": to, "type": typ})
+	}
+	outSettings := map[string]any{"reentry": "once", "goal": nil, "exit_on_enter": nil, "send_window": nil}
+	if given, ok := settings.(map[string]any); ok {
+		for k, v := range given {
+			outSettings[k] = v
+		}
+	}
+	return map[string]any{"steps": outSteps, "connections": outConns, "settings": outSettings}, issues
+}
+
+// fakeAutomationPublishIssues is what publish checks on top of the shape:
+// every email has a subject and a body with the unsubscribe link.
+func fakeAutomationPublishIssues(def map[string]any) []map[string]any {
+	var issues []map[string]any
+	steps, _ := def["steps"].([]any)
+	for i, raw := range steps {
+		step, _ := raw.(map[string]any)
+		if step["type"] != "send_email" {
+			continue
+		}
+		cfg, _ := step["config"].(map[string]any)
+		p := fmt.Sprintf("steps[%d].config", i)
+		if s, _ := cfg["subject"].(string); strings.TrimSpace(s) == "" {
+			issues = append(issues, map[string]any{"path": p + ".subject", "code": "required", "message": "A subject is required"})
+		}
+		body, _ := cfg["markdown"].(string)
+		if body == "" {
+			body, _ = cfg["html"].(string)
+		}
+		if !strings.Contains(body, "{{unsubscribe_url}}") {
+			issues = append(issues, map[string]any{"path": p, "code": "missing_unsubscribe", "message": "Add {{unsubscribe_url}} to the email body"})
+		}
+	}
+	return issues
+}
+
+func fakeCopyJSON(v any) map[string]any {
+	b, _ := json.Marshal(v)
+	var out map[string]any
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+func (f *fakeAPI) serveAutomations(w http.ResponseWriter, method, id, action string, body map[string]any) {
+	if f.automationsOff {
+		writeError(w, http.StatusNotFound, "Not found")
+		return
+	}
+	format := func(a *fakeAutomation) map[string]any {
+		var published any
+		if a.Published != nil {
+			p := fakeCopyJSON(a.Published)
+			p["id"] = fmt.Sprintf("%s_v%d", a.ID, a.Version)
+			p["version"] = a.Version
+			p["created_at"] = a.UpdatedAt
+			published = p
+		}
+		draft := fakeCopyJSON(a.Draft)
+		return map[string]any{
+			"object": "automation", "id": a.ID, "name": a.Name, "description": a.Description, "status": a.Status,
+			"paused_reason": a.PausedReason, "paused_detail": nil, "paused_at": nil, "has_unpublished_changes": a.Unpublished,
+			"trigger": nil, "activated_at": a.ActivatedAt, "archived_at": nil, "created_at": a.CreatedAt, "updated_at": a.UpdatedAt,
+			"steps": draft["steps"], "connections": draft["connections"], "settings": draft["settings"], "published": published,
+		}
+	}
+	refuse := func(status int, code, msg string, issues []map[string]any) {
+		out := map[string]any{"error": msg, "code": code}
+		if issues != nil {
+			out["issues"] = issues
+		}
+		writeJSON(w, status, out)
+	}
+
+	if method == http.MethodGet && id == "" {
+		rows := []map[string]any{}
+		for _, a := range f.automation {
+			rows = append(rows, format(a))
+		}
+		writeJSON(w, http.StatusOK, listBody(rows))
+		return
+	}
+	if method == http.MethodPost && id == "" {
+		name, _ := body["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if (body["steps"] == nil) != (body["connections"] == nil) {
+			writeError(w, http.StatusBadRequest, "Send steps and connections together")
+			return
+		}
+		steps := body["steps"]
+		if steps == nil {
+			steps = []any{map[string]any{"key": "trigger", "type": "trigger", "config": map[string]any{"type": "manual"}}}
+		}
+		def, issues := fakeAutomationDefinition(steps, body["connections"], body["settings"])
+		if issues != nil {
+			refuse(http.StatusUnprocessableEntity, "invalid_definition", "The automation definition is not valid", issues)
+			return
+		}
+		a := &fakeAutomation{ID: f.nextID("aut"), Name: strings.TrimSpace(name), Status: "draft", Draft: def, Unpublished: true}
+		fakeNullable(body, "description", &a.Description, true)
+		a.CreatedAt = f.now()
+		a.UpdatedAt = a.CreatedAt
+		f.automation[a.ID] = a
+		writeJSON(w, http.StatusCreated, format(a))
+		return
+	}
+	a, ok := f.automation[id]
+	if !ok {
+		writeError(w, http.StatusNotFound, "Automation not found")
+		return
+	}
+	switch {
+	case method == http.MethodGet && action == "":
+		writeJSON(w, http.StatusOK, format(a))
+	case method == http.MethodPatch && action == "":
+		if a.Status == "archived" {
+			refuse(http.StatusConflict, "archived", "An archived automation cannot be changed", nil)
+			return
+		}
+		_, hasSteps := body["steps"]
+		_, hasConns := body["connections"]
+		if hasSteps != hasConns {
+			writeError(w, http.StatusBadRequest, "Send steps and connections together")
+			return
+		}
+		_, hasSettings := body["settings"]
+		if hasSteps || hasSettings {
+			steps, conns, settings := a.Draft["steps"], a.Draft["connections"], a.Draft["settings"]
+			if hasSteps {
+				steps, conns = body["steps"], body["connections"]
+			}
+			if hasSettings {
+				settings = body["settings"]
+			}
+			def, issues := fakeAutomationDefinition(steps, conns, settings)
+			if issues != nil {
+				refuse(http.StatusUnprocessableEntity, "invalid_definition", "The automation definition is not valid", issues)
+				return
+			}
+			a.Draft = def
+			a.Unpublished = true
+		}
+		if name, ok := body["name"].(string); ok {
+			a.Name = strings.TrimSpace(name)
+		}
+		fakeNullable(body, "description", &a.Description, true)
+		a.UpdatedAt = f.now()
+		writeJSON(w, http.StatusOK, format(a))
+	case method == http.MethodDelete && action == "":
+		if a.Status != "archived" && (a.Status != "draft" || a.ActivatedAt != nil) {
+			refuse(http.StatusConflict, "not_deletable", "Only a draft that never ran, or an archived automation, can be deleted. Pause and archive it first.", nil)
+			return
+		}
+		delete(f.automation, id)
+		writeJSON(w, http.StatusOK, map[string]any{"object": "automation", "id": id, "deleted": true})
+	case method == http.MethodPost && action == "publish":
+		if a.Status == "archived" {
+			refuse(http.StatusConflict, "archived", "An archived automation cannot be published", nil)
+			return
+		}
+		if a.Unpublished || a.Published == nil {
+			if issues := fakeAutomationPublishIssues(a.Draft); issues != nil {
+				refuse(http.StatusUnprocessableEntity, "invalid_definition", "The automation cannot be published yet", issues)
+				return
+			}
+			a.Published = fakeCopyJSON(a.Draft)
+			a.Version++
+			a.Unpublished = false
+			a.UpdatedAt = f.now()
+		}
+		writeJSON(w, http.StatusOK, format(a))
+	case method == http.MethodPost && action == "activate":
+		switch {
+		case a.Status == "archived":
+			refuse(http.StatusConflict, "archived", "An archived automation cannot run again. Duplicate it instead.", nil)
+			return
+		case a.Status == "active":
+		case a.Status == "paused" && a.PausedReason != nil && *a.PausedReason == "account_suspended":
+			refuse(http.StatusForbidden, "account_suspended", "This automation was paused because sending was suspended. Contact support.", nil)
+			return
+		case a.Published == nil:
+			refuse(http.StatusConflict, "not_published", "Publish the automation before you activate it", nil)
+			return
+		default:
+			active := 0
+			for _, other := range f.automation {
+				if other.Status == "active" {
+					active++
+				}
+			}
+			if f.automationLimit > 0 && active >= f.automationLimit {
+				refuse(http.StatusPaymentRequired, "automation_limit", fmt.Sprintf("This team's plan allows %d active automation. Pause one, or upgrade the team's plan.", f.automationLimit), nil)
+				return
+			}
+			a.Status = "active"
+			a.PausedReason = nil
+			if a.ActivatedAt == nil {
+				now := f.now()
+				a.ActivatedAt = &now
+			}
+			a.UpdatedAt = f.now()
+		}
+		writeJSON(w, http.StatusOK, format(a))
+	case method == http.MethodPost && action == "pause":
+		switch a.Status {
+		case "active":
+			manual := "manual"
+			a.Status, a.PausedReason = "paused", &manual
+			a.UpdatedAt = f.now()
+		case "paused":
+		default:
+			refuse(http.StatusConflict, "not_active", "Only an active automation can be paused", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, format(a))
+	case method == http.MethodPost && action == "archive":
+		switch a.Status {
+		case "paused", "draft":
+			a.Status = "archived"
+			a.UpdatedAt = f.now()
+		case "archived":
+		default:
+			refuse(http.StatusConflict, "not_paused", "Pause the automation before you archive it", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, format(a))
+	default:
+		writeError(w, http.StatusNotFound, "Not found")
 	}
 }
